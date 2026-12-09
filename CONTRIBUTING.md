@@ -50,6 +50,15 @@ If the contribution doesn't meet the above criteria, you may fail our automated 
 5. ⤴️ Push your new branch to your fork. (e.g. `git push username fix-issue-16`).
 6. 📥 Open a Pull Request on github.com from your new branch on your fork to `main` in this repository.
 
+## Local Environment Setup ⚙️
+
+Building the project requires credentials for the Cardinal Commerce JFrog Artifactory repository. Export the following environment variables in your shell profile (e.g. `~/.zshrc` or `~/.bashrc`) before running Gradle:
+
+```bash
+export CARDINAL_JFROG_USER="<your-jfrog-username>"
+export CARDINAL_JFROG_KEY="<your-jfrog-api-key>"
+```
+
 ## Static Analysis 🔍
 
 This project is using [**ktlint**](https://github.com/pinterest/ktlint) with the [ktlint-gradle](https://github.com/jlleitschuh/ktlint-gradle) plugin to format your code. To reformat all the source code as well as the buildscript, run the `ktlintFormat` gradle task.
