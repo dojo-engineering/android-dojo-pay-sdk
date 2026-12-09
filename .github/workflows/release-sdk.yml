@@ -1,0 +1,431 @@
+name: Release SDK
+
+on:
+  push:
+    tags:
+      - 'tag/core_v*'
+      - 'tag/ui_v*'
+  workflow_dispatch:
+    inputs:
+      module:
+        description: 'SDK module to build/publish'
+        required: true
+        type: choice
+        options:
+          - sdk
+          - uisdk
+      mode:
+        description: 'Execution mode (push tags always run in release mode)'
+        required: true
+        default: dry-run
+        type: choice
+        options:
+          - dry-run
+          - central-staging
+          - snapshot
+          - release
+      create_release_and_prs:
+        description: 'Create GitHub Release and back-merge PRs (release mode only; always true on tag pushes)'
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+jobs:
+  prepare:
+    name: Prepare Release Metadata
+    runs-on: warp-ubuntu-latest-x64-2x
+    permissions:
+      contents: read
+    outputs:
+      module: ${{ steps.resolve.outputs.module }}
+      display_name: ${{ steps.resolve.outputs.display_name }}
+      release_version: ${{ steps.resolve.outputs.release_version }}
+      effective_version: ${{ steps.resolve.outputs.effective_version }}
+      mode: ${{ steps.resolve.outputs.mode }}
+      tag_name: ${{ steps.resolve.outputs.tag_name }}
+      create_release_and_prs: ${{ steps.resolve.outputs.create_release_and_prs }}
+      release_branch: ${{ steps.resolve.outputs.release_branch }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release parameters
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          INPUT_MODULE: ${{ inputs.module }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_CREATE_RELEASE_AND_PRS: ${{ inputs.create_release_and_prs }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            MODE="release"
+            CREATE_RELEASE_AND_PRS="true"
+            TAG_NAME="$REF_NAME"
+            case "$REF_NAME" in
+              tag/core_v*)
+                MODULE="sdk"
+                DISPLAY_NAME="Core"
+                ;;
+              tag/ui_v*)
+                MODULE="uisdk"
+                DISPLAY_NAME="UI"
+                ;;
+              *)
+                echo "::error::Unsupported release tag format: $REF_NAME"
+                exit 1
+                ;;
+            esac
+          else
+            MODULE="$INPUT_MODULE"
+            MODE="$INPUT_MODE"
+            CREATE_RELEASE_AND_PRS="$INPUT_CREATE_RELEASE_AND_PRS"
+            case "$MODULE" in
+              sdk)
+                DISPLAY_NAME="Core"
+                TAG_PREFIX="tag/core_v"
+                ;;
+              uisdk)
+                DISPLAY_NAME="UI"
+                TAG_PREFIX="tag/ui_v"
+                ;;
+              *)
+                echo "::error::Unsupported module: $MODULE"
+                exit 1
+                ;;
+            esac
+          fi
+
+          BUILD_FILE="./${MODULE}/build.gradle.kts"
+          RELEASE_VERSION=$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$BUILD_FILE" | head -n 1)
+          if [[ -z "$RELEASE_VERSION" ]]; then
+            echo "::error::Could not parse version from $BUILD_FILE"
+            exit 1
+          fi
+
+          if [[ "$EVENT_NAME" != "push" ]]; then
+            TAG_NAME="${TAG_PREFIX}${RELEASE_VERSION}"
+          fi
+
+          if [[ "$MODE" == "snapshot" ]]; then
+            EFFECTIVE_VERSION="${RELEASE_VERSION}-SNAPSHOT"
+          else
+            EFFECTIVE_VERSION="$RELEASE_VERSION"
+          fi
+
+          RELEASE_BRANCH=$(git branch -r --contains "$COMMIT_SHA" \
+            | sed 's|^[[:space:]]*origin/||' \
+            | grep -Ev '^(HEAD|develop|master)$' \
+            | head -n 1 || true)
+
+          {
+            echo "module=${MODULE}"
+            echo "display_name=${DISPLAY_NAME}"
+            echo "release_version=${RELEASE_VERSION}"
+            echo "effective_version=${EFFECTIVE_VERSION}"
+            echo "mode=${MODE}"
+            echo "tag_name=${TAG_NAME}"
+            echo "create_release_and_prs=${CREATE_RELEASE_AND_PRS}"
+            echo "release_branch=${RELEASE_BRANCH}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Release Metadata"
+            echo "- **Module:** \`${MODULE}\` (${DISPLAY_NAME})"
+            echo "- **Version:** \`${EFFECTIVE_VERSION}\`"
+            echo "- **Mode:** \`${MODE}\`"
+            echo "- **Tag:** \`${TAG_NAME}\`"
+            echo "- **Release Branch:** \`${RELEASE_BRANCH:-none}\`"
+            echo "- **Create Release & Back-Merge PRs:** \`${CREATE_RELEASE_AND_PRS}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build-and-verify:
+    name: Build & Verify Signed Artifacts
+    needs: prepare
+    runs-on: warp-ubuntu-latest-x64-2x
+    permissions:
+      contents: read
+    env:
+      CARDINAL_JFROG_USER: ${{ secrets.CARDINAL_JFROG_USER }}
+      CARDINAL_JFROG_KEY: ${{ secrets.CARDINAL_JFROG_KEY }}
+      ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_IN_MEMORY_KEY }}
+      ORG_GRADLE_PROJECT_signingInMemoryKeyId: ${{ secrets.SIGNING_IN_MEMORY_KEY_ID }}
+      ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_IN_MEMORY_KEY_PASSWORD }}
+      MODULE: ${{ needs.prepare.outputs.module }}
+      EFFECTIVE_VERSION: ${{ needs.prepare.outputs.effective_version }}
+      MODE: ${{ needs.prepare.outputs.mode }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - name: Build module and publish to local staging repository
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [[ "$MODE" == "snapshot" ]]; then
+            EXTRA_ARGS+=("-PUSE_SNAPSHOT=true")
+          fi
+          ./gradlew ":${MODULE}:build" ":${MODULE}:publishAllPublicationsToLocalStagingRepository" "${EXTRA_ARGS[@]}"
+
+      - name: Verify staged artifacts, POM, and GPG signatures
+        run: |
+          set -euo pipefail
+          STAGING_DIR="${MODULE}/build/staging-repo/tech/dojo/pay/${MODULE}/${EFFECTIVE_VERSION}"
+          if [[ ! -d "$STAGING_DIR" ]]; then
+            echo "::error::Expected staging directory not found: $STAGING_DIR"
+            exit 1
+          fi
+
+          for pattern in "*.aar" "*.aar.asc" "*.pom" "*.pom.asc" "*-sources.jar" "*-sources.jar.asc" "*-javadoc.jar" "*-javadoc.jar.asc"; do
+            if ! find "$STAGING_DIR" -maxdepth 1 -name "$pattern" | grep -q .; then
+              echo "::error::Missing expected artifact matching '${pattern}' in ${STAGING_DIR}"
+              ls -la "$STAGING_DIR"
+              exit 1
+            fi
+          done
+
+          echo "Verified staged artifacts in ${STAGING_DIR}:"
+          ls -la "$STAGING_DIR"
+
+      - name: Upload local staging bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: staging-${{ needs.prepare.outputs.module }}-${{ needs.prepare.outputs.effective_version }}
+          path: ${{ needs.prepare.outputs.module }}/build/staging-repo
+          retention-days: 14
+
+  publish-github-packages:
+    name: Publish to GitHub Packages
+    needs: [prepare, build-and-verify]
+    if: ${{ needs.prepare.outputs.mode == 'release' || needs.prepare.outputs.mode == 'snapshot' }}
+    runs-on: warp-ubuntu-latest-x64-2x
+    permissions:
+      contents: read
+      packages: write
+    env:
+      CARDINAL_JFROG_USER: ${{ secrets.CARDINAL_JFROG_USER }}
+      CARDINAL_JFROG_KEY: ${{ secrets.CARDINAL_JFROG_KEY }}
+      GITHUB_ACTOR: ${{ github.actor }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_IN_MEMORY_KEY }}
+      ORG_GRADLE_PROJECT_signingInMemoryKeyId: ${{ secrets.SIGNING_IN_MEMORY_KEY_ID }}
+      ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_IN_MEMORY_KEY_PASSWORD }}
+      MODULE: ${{ needs.prepare.outputs.module }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
+      MODE: ${{ needs.prepare.outputs.mode }}
+    steps:
+      - name: Check if version is already published to GitHub Packages
+        id: check
+        run: |
+          set -euo pipefail
+          if [[ "$MODE" == "snapshot" ]]; then
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          POM_URL="https://maven.pkg.github.com/Dojo-Engineering/android-dojo-pay-sdk/tech/dojo/pay/${MODULE}/${RELEASE_VERSION}/${MODULE}-${RELEASE_VERSION}.pom"
+          HTTP_STATUS=$(curl -sS -o /dev/null -w "%{http_code}" -u "${GITHUB_ACTOR}:${GITHUB_TOKEN}" -I "$POM_URL")
+          if [[ "$HTTP_STATUS" == "200" ]]; then
+            echo "::notice::tech.dojo.pay:${MODULE}:${RELEASE_VERSION} is already published on GitHub Packages — skipping."
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.check.outputs.already_published != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up JDK 17
+        if: steps.check.outputs.already_published != 'true'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        if: steps.check.outputs.already_published != 'true'
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - name: Publish artifact to GitHub Packages
+        if: steps.check.outputs.already_published != 'true'
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [[ "$MODE" == "snapshot" ]]; then
+            EXTRA_ARGS+=("-PUSE_SNAPSHOT=true")
+          fi
+          ./gradlew ":${MODULE}:publishAllPublicationsToGitHubPackagesRepository" "${EXTRA_ARGS[@]}"
+
+  publish-maven-central:
+    name: Publish to Maven Central
+    needs: [prepare, build-and-verify]
+    if: ${{ needs.prepare.outputs.mode == 'release' || needs.prepare.outputs.mode == 'central-staging' }}
+    runs-on: warp-ubuntu-latest-x64-2x
+    permissions:
+      contents: read
+    env:
+      CARDINAL_JFROG_USER: ${{ secrets.CARDINAL_JFROG_USER }}
+      CARDINAL_JFROG_KEY: ${{ secrets.CARDINAL_JFROG_KEY }}
+      ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+      ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+      ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_IN_MEMORY_KEY }}
+      ORG_GRADLE_PROJECT_signingInMemoryKeyId: ${{ secrets.SIGNING_IN_MEMORY_KEY_ID }}
+      ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_IN_MEMORY_KEY_PASSWORD }}
+      MODULE: ${{ needs.prepare.outputs.module }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
+      MODE: ${{ needs.prepare.outputs.mode }}
+    steps:
+      - name: Check if version is already live on Maven Central
+        id: check
+        run: |
+          set -euo pipefail
+          if [[ "$MODE" != "release" ]]; then
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          POM_URL="https://repo1.maven.org/maven2/tech/dojo/pay/${MODULE}/${RELEASE_VERSION}/${MODULE}-${RELEASE_VERSION}.pom"
+          HTTP_STATUS=$(curl -sS -o /dev/null -w "%{http_code}" -I "$POM_URL")
+          if [[ "$HTTP_STATUS" == "200" ]]; then
+            echo "::notice::tech.dojo.pay:${MODULE}:${RELEASE_VERSION} is already live on Maven Central — skipping."
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.check.outputs.already_published != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up JDK 17
+        if: steps.check.outputs.already_published != 'true'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        if: steps.check.outputs.already_published != 'true'
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - name: Publish artifact to Maven Central (Sonatype Central Portal)
+        if: steps.check.outputs.already_published != 'true'
+        run: |
+          set -euo pipefail
+          if [[ "$MODE" == "central-staging" ]]; then
+            ./gradlew ":${MODULE}:publishToMavenCentral" -PmavenCentralAutomaticPublishing=false
+          else
+            ./gradlew ":${MODULE}:publishAndReleaseToMavenCentral" -PmavenCentralAutomaticPublishing=true
+          fi
+
+  create-github-release:
+    name: Create GitHub Release
+    needs: [prepare, publish-github-packages, publish-maven-central]
+    if: ${{ needs.prepare.outputs.mode == 'release' && needs.prepare.outputs.create_release_and_prs == 'true' }}
+    runs-on: warp-ubuntu-latest-x64-2x
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
+      COMMIT_SHA: ${{ github.sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Create GitHub Release (idempotent)
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "::notice::GitHub Release '${TAG_NAME}' already exists — skipping."
+            exit 0
+          fi
+
+          gh release create "$TAG_NAME" \
+            --title "$TAG_NAME" \
+            --target "$COMMIT_SHA" \
+            --generate-notes
+
+  create-backmerge-prs:
+    name: Create Back-Merge PRs
+    needs: [prepare, publish-github-packages, publish-maven-central]
+    if: ${{ needs.prepare.outputs.mode == 'release' && needs.prepare.outputs.create_release_and_prs == 'true' }}
+    runs-on: warp-ubuntu-latest-x64-2x
+    permissions:
+      contents: read
+    env:
+      DISPLAY_NAME: ${{ needs.prepare.outputs.display_name }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
+      RELEASE_BRANCH: ${{ needs.prepare.outputs.release_branch }}
+    steps:
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.BOT_APP_ID }}
+          private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Create back-merge PRs to develop and master (idempotent)
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$RELEASE_BRANCH" ]]; then
+            echo "::notice::No dedicated release branch found containing this commit — skipping back-merge PRs."
+            exit 0
+          fi
+
+          for TARGET in develop master; do
+            if ! git show-ref --verify --quiet "refs/remotes/origin/${TARGET}"; then
+              echo "::notice::Target branch '${TARGET}' does not exist — skipping."
+              continue
+            fi
+
+            if git merge-base --is-ancestor "origin/${RELEASE_BRANCH}" "origin/${TARGET}"; then
+              echo "::notice::'${RELEASE_BRANCH}' is already merged into '${TARGET}' — skipping PR."
+              continue
+            fi
+
+            EXISTING_PR_COUNT=$(gh pr list \
+              --base "$TARGET" \
+              --head "$RELEASE_BRANCH" \
+              --state all \
+              --json number \
+              --jq 'length')
+
+            if [[ "$EXISTING_PR_COUNT" -gt 0 ]]; then
+              echo "::notice::A PR from '${RELEASE_BRANCH}' to '${TARGET}' already exists — skipping."
+              continue
+            fi
+
+            gh pr create \
+              --base "$TARGET" \
+              --head "$RELEASE_BRANCH" \
+              --title "${DISPLAY_NAME} Release ${RELEASE_VERSION} to ${TARGET}" \
+              --body "Do not squash and merge"
+          done

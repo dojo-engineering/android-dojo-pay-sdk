@@ -1,101 +1,106 @@
-import com.android.build.gradle.LibraryExtension
+import com.vanniktech.maven.publish.AndroidSingleVariantLibrary
 
 /**
- * The following plugin tasks care of setting up:
- * - Publishing to github packages
- * - Dokka for documentation
- * - sourceJar for attaching sources to publications
+ * Convention plugin configuring dual publishing for Android library modules:
+ * - Maven Central via Sonatype Central Portal (com.vanniktech.maven.publish)
+ * - GitHub Packages Maven Registry
+ * - LocalStaging repository (build/staging-repo) for signed dry-run verification
  *
- * To use it just apply:
- *
- * plugins {
- *     publish
- * }
- *
- * To your build.gradle.kts.
- *
- * If you copy over this file in your project, make sure to copy it inside: buildSrc/src/main/kotlin/publish.gradle.kts.
- * Make sure to copy over also buildSrc/build.gradle.kts otherwise this plugin will fail to compile due to missing dependencies.
+ * All credentials are resolved exclusively from environment variables:
+ * - GitHub Packages: GITHUB_ACTOR, GITHUB_TOKEN
+ * - Maven Central: ORG_GRADLE_PROJECT_mavenCentralUsername, ORG_GRADLE_PROJECT_mavenCentralPassword
+ * - GPG Signing: ORG_GRADLE_PROJECT_signingInMemoryKey,
+ *   ORG_GRADLE_PROJECT_signingInMemoryKeyId,
+ *   ORG_GRADLE_PROJECT_signingInMemoryKeyPassword
  */
-
 plugins {
-    id("maven-publish")
-//    id("org.jetbrains.dokka")
+    id("com.vanniktech.maven.publish")
 }
 
 group = "tech.dojo.pay"
 
-val sourcesJar = tasks.register<Jar>("sourcesJar") {
-    group = "build"
-    description = "Source jar"
-    archiveClassifier.set("sources")
-    if (plugins.hasPlugin("com.android.library")) {
-        from((project.extensions.getByName("android") as LibraryExtension).sourceSets.named("main").get().java.srcDirs)
-    } else {
-        from((project.extensions.getByName("sourceSets") as SourceSetContainer).named("main").get().allSource)
-    }
+val isSnapshot = (findProperty("USE_SNAPSHOT") as? String)?.toBoolean() == true
+val automaticRelease = (findProperty("mavenCentralAutomaticPublishing") as? String)?.toBoolean() ?: true
+
+val moduleDisplayName = when (project.name) {
+    "sdk" -> "Dojo Pay Android Core SDK"
+    "uisdk" -> "Dojo Pay Android UI SDK"
+    else -> "Dojo Pay Android SDK (${project.name})"
 }
-//
-// val dokkaJar = tasks.create<Jar>("dokkaJar") {
-//    group = JavaBasePlugin.DOCUMENTATION_GROUP
-//    description = "Javadoc jar from Analytics"
-//    archiveClassifier.set("javadoc")
-// //    from(tasks.dokkaJavadoc)
-// //    dependsOn(tasks.dokkaJavadoc)
-// }
 
-// tasks.dokkaJavadoc.configure {
-//    outputDirectory.set(buildDir.resolve("javadoc"))
-// }
+val moduleDescription = when (project.name) {
+    "sdk" -> "Core Android SDK for integrating Dojo Pay payments"
+    "uisdk" -> "Drop-in UI components and checkout flows for Dojo Pay on Android"
+    else -> "Dojo Pay Android SDK"
+}
 
-/**Create credentials.properties in root project folder file with gpr.user=GITHUB_USER_ID  & gpr.key=PERSONAL_ACCESS_TOKEN**/
-// Do Not delete this lines, used on release CI/CD steps
-// val credentialProperties = Properties()
-// credentialProperties.load(FileInputStream(rootProject.file("credentials.properties")))
+mavenPublishing {
+    configure(
+        AndroidSingleVariantLibrary(
+            variant = "release",
+            sourcesJar = true,
+            publishJavadocJar = true,
+        ),
+    )
 
-afterEvaluate {
+    publishToMavenCentral(automaticRelease = automaticRelease)
+    signAllPublications()
 
-    publishing {
-        repositories {
-            // Do Not delete this lines, used on release CI/CD steps
-//            maven {
-//                name = "GitHubPackages"
-//                url = uri("https://maven.pkg.github.com/Dojo-Engineering/android-dojo-pay-sdk")
-//                credentials {
-//                    username = credentialProperties["gpr.user"] as String
-//                    password = credentialProperties["gpr.key"] as String
-//                }
-//            }
-        }
+    pom {
+        name.set(moduleDisplayName)
+        description.set(moduleDescription)
+        inceptionYear.set("2023")
+        url.set("https://github.com/Dojo-Engineering/android-dojo-pay-sdk")
 
-        publications {
-            create<MavenPublication>("release") {
-                if (plugins.hasPlugin("com.android.library")) {
-                    from(components["release"])
-                } else {
-                    from(components["java"])
-                }
-
-                pom {
-                    if (!"USE_SNAPSHOT".byProperty.isNullOrBlank()) {
-                        version = "$version-SNAPSHOT"
-                    }
-                    description.set("Core project for Android libraries")
-                }
+        licenses {
+            license {
+                name.set("MIT License")
+                url.set("https://opensource.org/licenses/MIT")
+                distribution.set("repo")
             }
         }
+
+        developers {
+            developer {
+                id.set("dojo-engineering")
+                name.set("Dojo Engineering")
+                url.set("https://github.com/Dojo-Engineering")
+            }
+        }
+
+        scm {
+            url.set("https://github.com/Dojo-Engineering/android-dojo-pay-sdk")
+            connection.set("scm:git:git://github.com/Dojo-Engineering/android-dojo-pay-sdk.git")
+            developerConnection.set("scm:git:ssh://git@github.com/Dojo-Engineering/android-dojo-pay-sdk.git")
+        }
     }
 }
 
-val String.byProperty: String? get() = findProperty(this) as? String
+afterEvaluate {
+    val effectiveVersion = if (isSnapshot) "${project.version}-SNAPSHOT" else project.version.toString()
+    mavenPublishing {
+        coordinates(
+            groupId = "tech.dojo.pay",
+            artifactId = project.name,
+            version = effectiveVersion,
+        )
+    }
+}
 
-plugins.withId("com.android.library") {
-    val android = extensions.getByName("android") as LibraryExtension
+publishing {
+    repositories {
+        maven {
+            name = "GitHubPackages"
+            url = uri("https://maven.pkg.github.com/Dojo-Engineering/android-dojo-pay-sdk")
+            credentials {
+                username = System.getenv("GITHUB_ACTOR")
+                password = System.getenv("GITHUB_TOKEN")
+            }
+        }
 
-    android.publishing {
-        singleVariant("release") {
-            withJavadocJar()
-            withSourcesJar()
+        maven {
+            name = "LocalStaging"
+            url = uri(layout.buildDirectory.dir("staging-repo"))
         }
     }
 }
