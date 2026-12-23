@@ -1,0 +1,102 @@
+name: Routine Localization
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_branch:
+        description: 'Base branch for the localization PR'
+        required: false
+        default: develop
+        type: string
+
+permissions: {}
+
+jobs:
+  sync-lokalise:
+    name: Sync Lokalise Strings
+    runs-on: warp-ubuntu-latest-x64-2x
+    permissions:
+      contents: read
+    env:
+      BASE_BRANCH: ${{ inputs.base_branch || 'develop' }}
+      LOKALISE_CLI_VERSION: v3.2.0
+    steps:
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.BOT_APP_ID }}
+          private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.base_branch || 'develop' }}
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Install pinned Lokalise CLI
+        run: |
+          set -euo pipefail
+          curl -sfL "https://github.com/lokalise/lokalise-cli-2-go/releases/download/${LOKALISE_CLI_VERSION}/lokalise2_linux_x86_64.tar.gz" \
+            -o /tmp/lokalise2.tar.gz
+          tar -xzf /tmp/lokalise2.tar.gz -C /tmp lokalise2
+          chmod +x /tmp/lokalise2
+          /tmp/lokalise2 --version
+
+      - name: Download strings from Lokalise and open PR (idempotent)
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          LOKALISE_API_TOKEN: ${{ secrets.LOKALISE_API_TOKEN }}
+          LOKALISE_PROJECT_ID: ${{ vars.LOKALISE_PROJECT_ID }}
+        run: |
+          set -euo pipefail
+
+          TODAY=$(date +'%d-%m-%Y')
+          BRANCH="task/localisation_${TODAY}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B "$BRANCH"
+
+          /tmp/lokalise2 \
+            --token "$LOKALISE_API_TOKEN" \
+            --project-id "$LOKALISE_PROJECT_ID" \
+            file download \
+            --format xml \
+            --original-filenames=true \
+            --replace-breaks=false \
+            --bundle-structure "%LANG_ISO%/strings.%FORMAT%" \
+            --filter-langs en,es_ES,it_IT \
+            --language-mapping '[{"original_language_iso":"es_ES","custom_language_iso":"es"},{"original_language_iso":"it_IT","custom_language_iso":"it"}]' \
+            --filter-data nonfuzzy \
+            --indentation 4sp \
+            --unzip-to ./uisdk/src/main/res/values-
+
+          if [[ -z "$(git status --porcelain)" ]]; then
+            echo "::notice::No string updates found from Lokalise."
+            exit 0
+          fi
+
+          git add -A
+          git commit -m "Update strings files from Lokalise"
+
+          git fetch origin "$BRANCH" || true
+          git push --force-with-lease -u origin "$BRANCH"
+
+          EXISTING_PR_COUNT=$(gh pr list \
+            --base "$BASE_BRANCH" \
+            --head "$BRANCH" \
+            --state open \
+            --json number \
+            --jq 'length')
+
+          if [[ "$EXISTING_PR_COUNT" -gt 0 ]]; then
+            echo "::notice::Updated existing open localization PR for branch '${BRANCH}'."
+          else
+            gh pr create \
+              --base "$BASE_BRANCH" \
+              --head "$BRANCH" \
+              --title "Update strings from Lokalise (${TODAY})" \
+              --body "Automated string update downloaded from Lokalise."
+          fi

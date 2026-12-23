@@ -9,7 +9,6 @@ currentVersion=$(echo "$currentVersion" | sed 's/"//g')
 currentVersion=$(echo "$currentVersion" | sed 's/version = //g')
 
 modifiedFiles=$(git ls-files -m)
-modifiedFiles=''
 if [ -n "$modifiedFiles" ]; then
   echo "You have local changes to this files:"
   echo "$modifiedFiles"

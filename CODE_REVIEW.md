@@ -40,8 +40,8 @@ https://github.com/thoughtbot/guides/blob/main/code-review/README.md with minor 
   able to read individual updates based on their earlier feedback.
 - Seek to understand the reviewer's perspective.
 - Try to respond to every comment.
-- Wait to merge the branch until Bitrise (our continuous integration platform)tells you the test
-  suite is green in the branch.
+- Wait to merge the branch until GitHub Actions (our continuous integration platform) tells you the
+  checks are green in the branch.
 - Merge once you feel confident in the code and its impact on the project.
 - Final editorial control rests with the pull request author.
 
